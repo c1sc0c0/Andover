@@ -1,0 +1,1950 @@
+#!/usr/bin/env python3
+"""andover: a handover protocol and a shared pool.
+
+Standard library only. Run from anywhere; the repo root is inferred from this
+file's location.
+
+Commands: install, list, next, claim, heartbeat, release, done, drop, note,
+ask, answer, verify, prompt, new, import, doctor, lint, init, link.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HANDOVERS = ROOT / "handovers"
+ARCHIVE = ROOT / "archive"
+CLAIMS = ROOT / "claims"
+TEMPLATE = ROOT / "templates" / "HANDOVER.md"
+FLEET = ROOT / "fleet.yaml"
+
+ID_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9][a-z0-9-]*$")
+AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+FM_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", re.S)
+
+STATUSES = {"open", "blocked", "done", "dropped"}
+PRIORITIES = ["P0", "P1", "P2", "P3"]
+REQUIRED_FIELDS = ["id", "priority", "created", "expires", "status", "pickup", "repo"]
+REQUIRED_HEADINGS = ["Ask", "Context", "Do", "Done when"]
+DEFAULT_TTL = 90
+KNOWN_SCHEMA = 1
+
+
+class Fail(Exception):
+    """A user-facing failure. Printed without a traceback."""
+
+
+# --------------------------------------------------------------------------- time
+
+
+def now() -> datetime:
+    return datetime.now().astimezone().replace(microsecond=0)
+
+
+def iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+def as_aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.astimezone()
+
+
+def parse_dt(raw) -> datetime:
+    text = str(raw).strip().strip("\"'")
+    if not text:
+        raise Fail("empty date")
+    try:
+        return as_aware(datetime.fromisoformat(text.replace("Z", "+00:00")))
+    except ValueError:
+        try:
+            return as_aware(
+                datetime.combine(date.fromisoformat(text), datetime.min.time())
+            )
+        except ValueError:
+            raise Fail(f"bad date: {text!r}")
+
+
+def parse_day(raw) -> date:
+    return parse_dt(raw).date()
+
+
+# --------------------------------------------------------------- front matter
+
+
+def clean_scalar(raw: str):
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        return raw[1:-1]
+    return raw
+
+
+def parse_value(raw: str):
+    raw = raw.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return []
+        return [clean_scalar(part) for part in inner.split(",") if part.strip()]
+    return clean_scalar(raw)
+
+
+def load_handover(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Fail(f"cannot read {path}: {exc}")
+    match = FM_RE.match(text)
+    if not match:
+        raise Fail(f"{path}: missing or malformed front matter")
+    meta = {}
+    for line in match.group(1).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        meta[key.strip()] = parse_value(value)
+    return {
+        "path": path,
+        "id": path.stem,
+        "meta": meta,
+        "body": match.group(2),
+        "text": text,
+    }
+
+
+def set_field(text: str, key: str, value: str) -> str:
+    lines = text.splitlines()
+    pattern = re.compile(rf"^{re.escape(key)}:")
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            lines[index] = f"{key}: {value}"
+            return "\n".join(lines) + "\n"
+    for index, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            lines.insert(index, f"{key}: {value}")
+            return "\n".join(lines) + "\n"
+    raise Fail(f"no front matter found to set {key}")
+
+
+def append_section(text: str, heading: str, body: str) -> str:
+    return text.rstrip() + f"\n\n## {heading}\n\n{body.strip()}\n"
+
+
+def insert_progress(text: str, line: str) -> str:
+    lines = text.splitlines()
+    try:
+        start = next(
+            index for index, row in enumerate(lines) if row.strip() == "## Progress"
+        )
+    except StopIteration:
+        return text.rstrip() + f"\n\n## Progress\n\n{line}\n"
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if lines[index].startswith("## "):
+            end = index
+            break
+    cut = end
+    while cut > start + 1 and not lines[cut - 1].strip():
+        cut -= 1
+    lines.insert(cut, line)
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------- handovers
+
+
+def active_handovers() -> list:
+    return sorted(
+        (load_handover(path) for path in HANDOVERS.glob("*.md")),
+        key=lambda handover: (handover["meta"].get("created", ""), handover["id"]),
+    )
+
+
+def archived_handovers() -> list:
+    return [load_handover(path) for path in sorted(ARCHIVE.rglob("*.md"))]
+
+
+def find_handover(handover_id: str):
+    for handover in active_handovers() + archived_handovers():
+        if handover["id"] == handover_id:
+            return handover
+    return None
+
+
+def require_handover(handover_id: str) -> dict:
+    handover = find_handover(handover_id)
+    if handover is None:
+        raise Fail(f"no handover named {handover_id}")
+    return handover
+
+
+def is_archived(handover: dict) -> bool:
+    return ARCHIVE in handover["path"].parents
+
+
+def expired(handover: dict) -> bool:
+    raw = handover["meta"].get("expires")
+    if not raw:
+        return False
+    return date.today() > parse_day(raw)
+
+
+
+
+def extract_ask(handover: dict) -> str:
+    match = re.search(r"^##[ \t]+Ask[ \t]*\n+(.+?)(?=\n#{1,6}[ \t]|\Z)", handover["body"], re.S | re.M)
+    if not match:
+        return ""
+    return " ".join(match.group(1).split())
+
+
+def machine_name() -> str:
+    """This machine's slug: $ANDOVER_MACHINE, else the hostname's first label."""
+    machine = (os.environ.get("ANDOVER_MACHINE") or "").strip().lower()
+    if not machine:
+        machine = socket.gethostname().split(".")[0].lower()
+    return machine
+
+
+def where_of(handover: dict) -> list:
+    """The handover's where field as a list of machine slugs ('any' allowed alone)."""
+    where = handover["meta"].get("where", "any")
+    if isinstance(where, list):
+        return [str(item).strip().lower() for item in where if str(item).strip()]
+    return [str(where).strip().lower() or "any"]
+
+
+def where_ok(handover: dict, machine: str) -> bool:
+    where = where_of(handover)
+    if where == ["any"]:
+        return True
+    return machine in where
+
+
+def where_display(handover: dict) -> str:
+    where = where_of(handover)
+    return "any" if where == ["any"] else ",".join(where)
+
+
+def pickable(handover: dict, agent: str, machine: str) -> bool:
+    pickup = str(handover["meta"].get("pickup", "any"))
+    if pickup in ("any", "agent"):
+        return where_ok(handover, machine)
+    if pickup == "human":
+        return False
+    return pickup == agent and where_ok(handover, machine)
+
+
+# -------------------------------------------------------------------- claims
+
+
+def claim_path(handover_id: str, agent: str) -> Path:
+    return CLAIMS / f"{handover_id}__{agent}.json"
+
+
+def claim_files(handover_id: str) -> list:
+    return sorted(CLAIMS.glob(f"{handover_id}__*.json"))
+
+
+def load_claim(path: Path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data["_path"] = path
+    return data
+
+
+def is_live(claim: dict) -> bool:
+    try:
+        return parse_dt(claim.get("expires_at", "")) > now()
+    except Fail:
+        return False
+
+
+def live_claims(handover_id: str) -> list:
+    found = []
+    for path in claim_files(handover_id):
+        claim = load_claim(path)
+        if claim and is_live(claim):
+            found.append(claim)
+    return found
+
+
+def all_live_claims() -> list:
+    found = []
+    for path in CLAIMS.glob("*.json"):
+        claim = load_claim(path)
+        if claim and is_live(claim):
+            found.append(claim)
+    return found
+
+
+def held_by(claim: dict) -> str:
+    until = parse_dt(claim.get("expires_at", "")).strftime("%H:%M")
+    intent = claim.get("intent") or ""
+    tail = f" ({intent})" if intent else ""
+    return f"{claim.get('id')} is claimed by {claim.get('agent')} until {until}{tail}"
+
+
+def write_claim(claim: dict) -> None:
+    CLAIMS.mkdir(parents=True, exist_ok=True)
+    order = ["id", "agent", "host", "claimed_at", "expires_at", "intent"]
+    payload = {key: claim.get(key) for key in order if key in claim}
+    for key, value in claim.items():
+        if not key.startswith("_") and key not in payload:
+            payload[key] = value
+    claim_path(claim["id"], claim["agent"]).write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+# ----------------------------------------------------------------------- git
+
+
+def has_remote() -> bool:
+    if os.environ.get("ANDOVER_OFFLINE") == "1":
+        return False
+    if not (ROOT / ".git").exists():
+        return False
+    result = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0
+
+
+def git(*args, check: bool = True):
+    result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise Fail(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def sync() -> None:
+    if not has_remote():
+        return
+    result = git("pull", "--rebase", "--autostash", check=False)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise Fail(f"could not sync with origin, fix this first:\n{detail}")
+
+
+def publish(message: str) -> bool:
+    if not has_remote():
+        return False
+    paths = ["handovers", "claims", "archive"]
+    git("add", "--", *paths)
+    git("commit", "-m", message, check=False)
+    for _ in range(3):
+        result = git("push", "origin", "HEAD", check=False)
+        if result.returncode == 0:
+            return True
+        git("pull", "--rebase", "--autostash", check=False)
+    raise Fail("push failed three times. Another agent is active; re-run the command.")
+
+
+# -------------------------------------------------------------------- agent
+
+
+def agent_name(raw) -> str:
+    agent = (raw or os.environ.get("ANDOVER_AGENT") or "").strip()
+    if not agent:
+        host = socket.gethostname().split(".")[0].lower()
+        agent = f"local-{host}"
+        print(
+            f"andover: ANDOVER_AGENT is not set, using {agent}. Set it to a stable "
+            f"<tool>-<host> slug.",
+            file=sys.stderr,
+        )
+    if not AGENT_RE.match(agent):
+        raise Fail(f"agent slug must match {AGENT_RE.pattern}: {agent!r}")
+    return agent
+
+
+# ---------------------------------------------------------------------- fleet
+
+
+def load_fleet():
+    """Parse fleet.yaml, the instance registry. Returns None when absent.
+
+    A deliberately small subset of YAML, same spirit as the front matter
+    parser: two sections with flat scalar or inline-list values.
+
+        environments:
+          <slug>:
+            means: [a, b]
+            note: free text
+        agents:
+          <agent-slug>: <environment-slug>
+        repos:
+          <repo-name>: <path, ~ allowed>
+    """
+    if not FLEET.exists():
+        return None
+    environments, agents, repos = {}, {}, {}
+    section = None
+    current = None
+    for raw in FLEET.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            section = line.rstrip(":").strip()
+            current = None
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        if section == "environments":
+            if indent <= 2:
+                current = key
+                environments.setdefault(current, {})
+            elif current:
+                environments[current][key] = parse_value(value)
+        elif section == "agents":
+            agents[clean_scalar(key)] = clean_scalar(value)
+        elif section == "repos":
+            repos[clean_scalar(key)] = clean_scalar(value)
+    return {"environments": environments, "agents": agents, "repos": repos}
+
+
+def repo_root_for(handover: dict, fleet):
+    """The local checkout to lint a handover's paths against, or None."""
+    if not fleet:
+        return None
+    raw = (fleet.get("repos") or {}).get(str(handover["meta"].get("repo", "")))
+    if not raw:
+        return None
+    return Path(str(raw)).expanduser()
+
+
+def path_like(token: str) -> bool:
+    if not token or " " in token:
+        return False
+    if token.startswith("http") or "://" in token:
+        return False
+    return "/" in token or token.startswith("~")
+
+
+# -------------------------------------------------------------------- questions
+
+
+QUESTION_RE = re.compile(r"^- \[[ x]\] Q(\d+) ", re.M)
+
+
+def question_number(handover: dict) -> int:
+    numbers = [int(match) for match in QUESTION_RE.findall(handover["text"])]
+    return max(numbers, default=0) + 1
+
+
+def insert_question(text: str, entry: str) -> str:
+    lines = text.splitlines()
+    try:
+        start = next(
+            index for index, row in enumerate(lines) if row.strip() == "## Questions"
+        )
+    except StopIteration:
+        return text.rstrip() + f"\n\n## Questions\n\n{entry}\n"
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if lines[index].startswith("## "):
+            end = index
+            break
+    cut = end
+    while cut > start + 1 and not lines[cut - 1].strip():
+        cut -= 1
+    lines.insert(cut, entry)
+    return "\n".join(lines) + "\n"
+
+
+def insert_answer(text: str, number: int, entry: str) -> str:
+    lines = text.splitlines()
+    q_index = None
+    pattern = re.compile(rf"^- \[[ x]\] Q{number} ")
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            q_index = index
+            break
+    if q_index is None:
+        raise Fail(f"question Q{number} not found")
+    end = q_index + 1
+    while end < len(lines) and (lines[end].startswith("  - A ") or not lines[end].strip()):
+        if not lines[end].strip():
+            break
+        end += 1
+    lines.insert(end, entry)
+    flipped = lines[q_index].replace("- [ ] Q", "- [x] Q", 1)
+    if flipped == lines[q_index]:
+        raise Fail(f"question Q{number} is already answered")
+    lines[q_index] = flipped
+    return "\n".join(lines) + "\n"
+
+
+def unanswered_questions(handover: dict) -> int:
+    return len(re.findall(r"^- \[ \] Q\d+ ", handover["text"], re.M))
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_list(args) -> int:
+    rows = []
+    for handover in active_handovers():
+        claims = live_claims(handover["id"])
+        if claims:
+            state = f"{claims[0]['agent']}"
+        else:
+            state = "-"
+        rows.append(
+            {
+                "id": handover["id"],
+                "priority": str(handover["meta"].get("priority", "?")),
+                "status": str(handover["meta"].get("status", "?")),
+                "expires": str(handover["meta"].get("expires", "")),
+                "claim": state,
+                "where": where_display(handover),
+            }
+        )
+    if not rows:
+        print("no live handovers. Write one with: python3 bin/andover new --title ...")
+        return 0
+    rank = {priority: index for index, priority in enumerate(PRIORITIES)}
+    rows.sort(key=lambda row: (rank.get(row["priority"], 9), row["id"]))
+    print(
+        f"{'ID':<42} {'P':<3} {'STATUS':<8} {'EXPIRES':<12} {'WHERE':<14} CLAIM"
+    )
+    for row in rows:
+        print(
+            f"{row['id']:<42} {row['priority']:<3} {row['status']:<8} "
+            f"{row['expires']:<12} {row['where']:<14} {row['claim']}"
+        )
+    return 0
+
+
+def cmd_next(args) -> int:
+    agent = agent_name(args.agent)
+    machine = machine_name()
+    rank = {priority: index for index, priority in enumerate(PRIORITIES)}
+    candidates = []
+    for handover in active_handovers():
+        meta = handover["meta"]
+        if meta.get("status") != "open":
+            continue
+        if expired(handover):
+            continue
+        if not pickable(handover, agent, machine):
+            continue
+        claims = [claim for claim in live_claims(handover["id"]) if claim.get("agent") != agent]
+        if claims:
+            continue
+        candidates.append(handover)
+    if not candidates:
+        print("nothing open. Do not invent work.")
+        return 0
+    candidates.sort(
+        key=lambda handover: (
+            rank.get(str(handover["meta"].get("priority", "P3")), 3),
+            handover["meta"].get("created", ""),
+        )
+    )
+    handover = candidates[0]
+    head = f"{handover['id']}  {handover['meta'].get('priority')}".rstrip()
+    where = where_display(handover)
+    if where != "any":
+        head += f"  [where: {where}]"
+    print(head)
+    ask = extract_ask(handover)
+    if ask:
+        print(f"  ask: {ask}")
+    print(f"  claim: python3 bin/andover claim {handover['id']} --agent {agent} --intent \"...\"")
+    return 0
+
+
+
+def cmd_claim(args) -> int:
+    agent = agent_name(args.agent)
+    handover = require_handover(args.id)
+    meta = handover["meta"]
+    if is_archived(handover):
+        raise Fail(f"{args.id} is archived")
+    if meta.get("status") != "open":
+        raise Fail(f"{args.id} is {meta.get('status')}, not open")
+    if expired(handover):
+        raise Fail(
+            f"{args.id} expired on {meta.get('expires')}. Rewrite the context or drop it."
+        )
+    machine = machine_name()
+    if not where_ok(handover, machine):
+        raise Fail(
+            f"{args.id} runs on {where_display(handover)}, and you are on {machine}. "
+            f"Claim it from there (set ANDOVER_MACHINE if the names disagree)."
+        )
+
+    rivals = [claim for claim in live_claims(args.id) if claim.get("agent") != agent]
+    if rivals:
+        raise Fail(held_by(rivals[0]))
+
+    held = [claim for claim in all_live_claims() if claim.get("agent") == agent]
+    if held:
+        raise Fail(
+            f"you already hold {held[0].get('id')}. Finish or release it first."
+        )
+
+    if has_remote():
+        sync()
+        rivals = [claim for claim in live_claims(args.id) if claim.get("agent") != agent]
+        if rivals:
+            raise Fail("lost the race after sync. " + held_by(rivals[0]))
+
+    claim = {
+        "id": args.id,
+        "agent": agent,
+        "host": socket.gethostname(),
+        "claimed_at": iso(now()),
+        "expires_at": iso(now() + timedelta(minutes=claim_ttl(args))),
+        "intent": args.intent or "",
+            }
+    write_claim(claim)
+    publish(f"claim: {args.id} by {agent}")
+
+    rivals = [item for item in live_claims(args.id) if item.get("agent") != agent]
+    if rivals:
+        mine = load_claim(claim_path(args.id, agent)) or claim
+        winner = min([mine] + rivals, key=lambda item: parse_dt(item["claimed_at"]))
+        if winner.get("agent") != agent:
+            claim_path(args.id, agent).unlink(missing_ok=True)
+            publish(f"release: {args.id} by {agent} (lost tie break)")
+            print("lost the tie break to " + str(winner.get("agent")), file=sys.stderr)
+            return 2
+
+    print(f"claimed {args.id} as {agent} until {claim['expires_at']}")
+    print(f"  heartbeat every ~20 min: python3 bin/andover heartbeat {args.id} --agent {agent}")
+    return 0
+
+
+def claim_ttl(args) -> int:
+    """The claim's lifetime in minutes: --ttl if given, else 90."""
+    if getattr(args, "ttl", None):
+        return args.ttl
+    return DEFAULT_TTL
+
+
+def cmd_heartbeat(args) -> int:
+    agent = agent_name(args.agent)
+    path = claim_path(args.id, agent)
+    if not path.exists():
+        raise Fail(f"you do not hold {args.id} (no {path.name})")
+    claim = load_claim(path)
+    if not claim:
+        raise Fail(f"{path.name} is unreadable; release and claim again")
+    if not is_live(claim):
+        raise Fail("your claim expired. Stop, then claim again.")
+    handover = find_handover(args.id)
+    claim["expires_at"] = iso(now() + timedelta(minutes=claim_ttl(args)))
+    write_claim(claim)
+    publish(f"heartbeat: {args.id} by {agent}")
+    print(f"heartbeat {args.id} until {claim['expires_at']}")
+    return 0
+
+
+def cmd_release(args) -> int:
+    agent = agent_name(args.agent)
+    path = claim_path(args.id, agent)
+    if not path.exists():
+        path.unlink()
+    publish(f"release: {args.id} by {agent}")
+    print(f"released {args.id}")
+    return 0
+
+
+def close_handover(handover: dict, status: str, note: str, agent: str) -> Path:
+    handover_id = handover["id"]
+    text = handover["text"]
+    text = set_field(text, "status", status)
+    text = set_field(text, "closed_at", iso(now()))
+    text = set_field(text, "closed_by", agent)
+    heading = "Outcome" if status == "done" else "Outcome"
+    body = note.strip()
+    if status == "dropped":
+        body = ("Dropped. " + body).strip()
+    text = append_section(text, heading, body or status)
+    destination_dir = ARCHIVE / now().strftime("%Y-%m")
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination = destination_dir / handover["path"].name
+    handover["path"].write_text(text, encoding="utf-8")
+    shutil.move(str(handover["path"]), str(destination))
+    for path in claim_files(handover_id):
+        path.unlink()
+    publish(f"{status}: {handover_id}")
+    return destination
+
+
+def cmd_done(args) -> int:
+    agent = agent_name(args.agent)
+    handover = require_handover(args.id)
+    if is_archived(handover):
+        raise Fail(f"{args.id} is already archived")
+    if not args.note:
+        raise Fail("done needs --note: one line on what changed and where")
+    rivals = [claim for claim in live_claims(args.id) if claim.get("agent") != agent]
+    if rivals:
+        raise Fail(held_by(rivals[0]))
+    destination = close_handover(handover, "done", args.note, agent)
+    print(f"done: {args.id} -> {destination.relative_to(ROOT)}")
+    return 0
+
+
+def cmd_drop(args) -> int:
+    agent = agent_name(args.agent)
+    handover = require_handover(args.id)
+    if is_archived(handover):
+        raise Fail(f"{args.id} is already archived")
+    rivals = [claim for claim in live_claims(args.id) if claim.get("agent") != agent]
+    if rivals:
+        raise Fail(held_by(rivals[0]))
+    destination = close_handover(handover, "dropped", args.why, agent)
+    print(f"dropped: {args.id} -> {destination.relative_to(ROOT)}")
+    return 0
+
+
+def cmd_note(args) -> int:
+    agent = agent_name(args.agent)
+    handover = require_handover(args.id)
+    if is_archived(handover):
+        raise Fail(f"{args.id} is archived; notes are for open handovers")
+    held = [claim for claim in live_claims(args.id) if claim.get("agent") == agent]
+    if not held:
+        raise Fail(f"you do not hold {args.id}. Claim it, or leave the handover alone.")
+    message = " ".join(args.message).strip()
+    if not message:
+        raise Fail("empty note")
+    line = f"- {iso(now())} `{agent}`: {message}"
+    handover["path"].write_text(insert_progress(handover["text"], line), encoding="utf-8")
+    publish(f"note: {args.id} by {agent}")
+    print("noted")
+    return 0
+
+
+def cmd_ask(args) -> int:
+    agent = agent_name(args.agent)
+    handover = require_handover(args.id)
+    if is_archived(handover):
+        raise Fail(f"{args.id} is archived; questions are for open handovers")
+    held = [claim for claim in live_claims(args.id) if claim.get("agent") == agent]
+    if not held:
+        raise Fail(f"you do not hold {args.id}. Claim it, or leave the handover alone.")
+    question = " ".join(args.question).strip()
+    if not question:
+        raise Fail("empty question")
+    number = question_number(handover)
+    entry = f"- [ ] Q{number} ({agent} {iso(now())}): {question}"
+    handover["path"].write_text(insert_question(handover["text"], entry), encoding="utf-8")
+    publish(f"ask: {args.id} Q{number} by {agent}")
+    print(f"asked Q{number}; a human can answer with:")
+    print(f"  python3 bin/andover answer {args.id} {number} \"...\" --agent human-<name>")
+    return 0
+
+
+def cmd_answer(args) -> int:
+    agent = agent_name(args.agent)
+    handover = require_handover(args.id)
+    if is_archived(handover):
+        raise Fail(f"{args.id} is archived; questions are for open handovers")
+    answer = " ".join(args.answer).strip()
+    if not answer:
+        raise Fail("empty answer")
+    text = insert_answer(handover["text"], args.number, f"  - A ({agent} {iso(now())}): {answer}")
+    handover["path"].write_text(text, encoding="utf-8")
+    publish(f"answer: {args.id} Q{args.number} by {agent}")
+    print(f"answered Q{args.number}")
+    return 0
+
+
+def done_items(handover: dict) -> list:
+    start = re.search(r"^##[ \t]+Done when[ \t]*$", handover["body"], re.M)
+    if not start:
+        return []
+    body = handover["body"][start.end() :]
+    stop = re.search(r"^##[ \t]+", body[1:], re.M)
+    if stop:
+        body = body[: stop.start() + 1]
+    items = []
+    for line in body.splitlines():
+        match = re.match(r"^\s*- \[ \] (.*)$", line)
+        if match:
+            items.append(match.group(1).strip())
+    return items
+
+
+def cmd_verify(args) -> int:
+    handover = require_handover(args.id)
+    if is_archived(handover):
+        raise Fail(f"{args.id} is archived")
+    items = done_items(handover)
+    if not items:
+        raise Fail(f"{args.id} has no unchecked '## Done when' items")
+    manual = 0
+    failures = 0
+    for item in items:
+        commands = [token for token in re.findall(r"`([^`]+)`", item) if path_like(token) or re.match(r"^[\w./~-]", token)]
+        # a cited command has a space and no prose fragments like `status: done`
+        runnable = [
+            token for token in commands
+            if " " in token and not token.split(" ", 1)[0].endswith(":")
+        ]
+        paths = [token for token in commands if path_like(token)]
+        if runnable:
+            for command in runnable:
+                if not args.run:
+                    print(f"would run: {command}")
+                    continue
+                result = subprocess.run(
+                    ["sh", "-c", command], capture_output=True, text=True
+                )
+                status = "ok" if result.returncode == 0 else f"FAILED ({result.returncode})"
+                if result.returncode != 0:
+                    failures += 1
+                output = (result.stdout or result.stderr).strip().splitlines()
+                tail = output[-1] if output else ""
+                print(f"ran: {command}\n  -> {status}" + (f"  {tail}" if tail else ""))
+        else:
+            manual += 1
+            print(f"manual: {item}")
+        for path_token in paths:
+            candidate = Path(path_token).expanduser()
+            if candidate.is_absolute() and not candidate.exists():
+                print(f"note: {path_token} does not exist on this machine")
+    if not args.run:
+        print(
+            "\nshowing what verify would do. Re-run with --run to execute the "
+            "commands cited in '## Done when'."
+        )
+        return 0
+    print(f"\nverify: {len(items)} items, {failures} failed commands, {manual} manual")
+    return 1 if failures else 0
+
+
+def lint_findings(handover: dict, fleet) -> list:
+    """Lint one handover, returning finding strings (may be empty)."""
+    label = str(handover["path"].relative_to(ROOT))
+    root = repo_root_for(handover, fleet)
+    findings = []
+
+    repo = str(handover["meta"].get("repo", ""))
+    if fleet and root is None and repo and "://" not in repo:
+        findings.append(f"{label}: repo {repo!r} has no path in fleet.yaml; path checks skipped")
+
+    ask = re.search(r"^##[ \t]+Ask[ \t]*\n(.*?)(?=^##[ \t]|\Z)", handover["body"], re.S | re.M)
+    ask_text = " ".join(ask.group(1).split()) if ask else ""
+    if not ask_text:
+        findings.append(f"{label}: '## Ask' is empty; one sentence naming the outcome")
+    elif not re.sub(r"https?://\S+", "", ask_text).split():
+        findings.append(f"{label}: '## Ask' is a link dump; state the outcome in words")
+
+    if not re.search(r"^##[ \t]+Don't[ \t]*$", handover["body"], re.M):
+        findings.append(f"{label}: no '## Don't' section; dead ends and forbidden steps go there")
+
+    pasted = [
+        len(block.splitlines())
+        for block in re.findall(r"```[^\n]*\n(.*?)\n```", handover["body"], re.S)
+        if len(block.splitlines()) > 30
+    ]
+    if pasted:
+        findings.append(
+            f"{label}: pastes {max(pasted)} lines of code in a fence; "
+            "point at the path instead"
+        )
+
+    body_lines = len(handover["body"].splitlines())
+    if body_lines > 200:
+        findings.append(
+            f"{label}: body is {body_lines} lines; a handover is a briefing, "
+            "not a transcript"
+        )
+
+    openq = re.search(
+        r"^##[ \t]+Open questions[ \t]*\n(.*?)(?=^##[ \t]|\Z)",
+        handover["body"],
+        re.S | re.M,
+    )
+    if openq and re.search(r"^\s*-\s+\S", openq.group(1), re.M):
+        findings.append(
+            f"{label}: '## Open questions' has items; the claimant should raise "
+            "them with 'andover ask' so answers land in the file"
+        )
+
+    files = re.search(r"^##[ \t]+Files[ \t]*\n(.*?)(?=^##[ \t]|\Z)", handover["body"], re.S | re.M)
+    if not files:
+        findings.append(f"{label}: no '## Files' section")
+        return findings
+    tokens = []
+    for token in re.findall(r"`([^`]+)`", files.group(1)):
+        if path_like(token):
+            tokens.append(token)
+    if not tokens:
+        findings.append(f"{label}: '## Files' names no paths in backticks")
+        return findings
+    for token in tokens:
+        candidate = Path(token).expanduser()
+        if not candidate.is_absolute() and root is None:
+            continue
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if not candidate.exists():
+            findings.append(f"{label}: {token} does not exist here")
+    return findings
+
+
+def cmd_lint(args) -> int:
+    fleet = load_fleet()
+    if args.id:
+        handovers = [require_handover(args.id)]
+    else:
+        handovers = [handover for handover in active_handovers() if handover["meta"].get("status") == "open"]
+    if not handovers:
+        print("no open handovers to lint")
+        return 0
+    findings = 0
+    for handover in handovers:
+        for finding in lint_findings(handover, fleet):
+            print(finding)
+            findings += 1
+    print(f"lint: {len(handovers)} handover(s), {findings} finding(s)")
+    return 1 if findings else 0
+
+
+
+def cmd_prompt(args) -> int:
+    handover = require_handover(args.id)
+    meta = handover["meta"]
+    print("You are picking up an Andover handover.")
+    print()
+    print(f"Handover:  {handover['id']}")
+    print(f"Repo: {meta.get('repo', '?')}")
+    print(f"Pri:  {meta.get('priority', '?')}")
+    print()
+    print("Read the whole handover before acting. Claim it first:")
+    print(f"  python3 bin/andover claim {handover['id']} --agent <your-agent-slug> --intent \"...\"")
+    print()
+    print("Then say back, in your own words, the goal, the settled decisions, and the")
+    print("next step, and flag anything marked unverified or contradicting the repo,")
+    print("before you act. If the restatement is wrong, stop and ask.")
+    print()
+    print("--- BEGIN HANDOVER ---")
+    print(handover["text"].rstrip())
+    print("--- END HANDOVER ---")
+    return 0
+
+
+def slugify(title: str, max_words: int = 4) -> str:
+    words = re.findall(r"[a-z0-9]+", title.lower())
+    return "-".join(words[:max_words]) or "handover"
+
+
+def cmd_new(args) -> int:
+    if not args.repo:
+        raise Fail("new needs --repo: the repo where the work happens")
+    if not TEMPLATE.exists():
+        raise Fail(f"missing template: {TEMPLATE}")
+    template = TEMPLATE.read_text(encoding="utf-8")
+    day = date.today()
+    slug = args.slug or slugify(args.title)
+    base = slug
+    candidate = base
+    counter = 2
+    while (HANDOVERS / f"{day.isoformat()}_{candidate}.md").exists():
+        candidate = f"{base}-{counter}"
+        counter += 1
+    handover_id = f"{day.isoformat()}_{candidate}"
+    expires = day + timedelta(days=args.expires)
+
+    text = template
+    text = text.replace("<YYYY-MM-DD_slug>", handover_id)
+    text = text.replace("<ISO 8601 with offset>", iso(now()))
+    text = text.replace("<YYYY-MM-DD>", expires.isoformat())
+    text = text.replace("<repo or URL where the work happens>", args.repo)
+    text = text.replace("<One line. Specific enough to tell two handovers apart.>", args.title)
+    text = re.sub(r"^priority: P2$", f"priority: {args.priority}", text, flags=re.M)
+    text = re.sub(r"^pickup: any$", f"pickup: {args.pickup}", text, flags=re.M)
+    where_value = args.where.strip() or "any"
+    if "," in where_value:
+        parts = [part.strip() for part in where_value.split(",") if part.strip()]
+        where_value = "[" + ", ".join(parts) + "]"
+    text = re.sub(r"^where: any$", f"where: {where_value}", text, flags=re.M)
+
+    path = HANDOVERS / f"{handover_id}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    print(f"created {path.relative_to(ROOT)}")
+    print("brief, don't transcribe:")
+    print("  ## Ask: one sentence, one outcome")
+    print("  ## Context: decisions with reasons, dead ends with why they failed;")
+    print("  anything you did not verify, mark 'unverified'")
+    print("  ## Don't: every failed attempt; ## Files: paths, never pasted code")
+    print(f"then: python3 bin/andover doctor && python3 bin/andover lint {handover_id}")
+    return 0
+
+
+# --------------------------------------------------------------------- import
+#
+# import reads any Markdown (an old handover, a chat transcript saved as a
+# file, project notes) and rewrites it into the handover shape as a DRAFT.
+# The CLI is deliberately dumb: it maps structure, preserves facts, and
+# derives what it must. The understanding is the agent's job; import prints
+# a review brief that says exactly what to fix before anyone claims it.
+
+
+CANON_ORDER = [
+    "Ask", "Context", "State", "Do", "Done when", "Don't", "Files",
+    "Open questions", "Progress", "Questions", "Outcome",
+]
+
+SECTION_ALIASES = {
+    "ask": "Ask", "goal": "Ask", "objective": "Ask", "task": "Ask",
+    "request": "Ask", "the ask": "Ask",
+    "context": "Context", "background": "Context", "why": "Context",
+    "notes": "Context", "summary": "Context", "overview": "Context",
+    "state": "State", "facts": "State", "key facts": "State",
+    "current state": "State", "where things stand": "State",
+    "do": "Do", "steps": "Do", "plan": "Do", "next steps": "Do",
+    "to do": "Do", "todo": "Do", "tasks": "Do", "actions": "Do",
+    "done when": "Done when", "acceptance": "Done when",
+    "acceptance criteria": "Done when", "success criteria": "Done when",
+    "definition of done": "Done when", "checks": "Done when",
+    "don't": "Don't", "dont": "Don't", "do not": "Don't", "never": "Don't",
+    "warnings": "Don't", "caveats": "Don't", "gotchas": "Don't",
+    "constraints": "Don't",
+    "files": "Files", "file paths": "Files", "paths": "Files",
+    "reading list": "Files", "references": "Files",
+    "open questions": "Open questions", "unknowns": "Open questions",
+    "unsettled": "Open questions",
+    "questions": "Questions",
+    "progress": "Progress", "log": "Progress", "updates": "Progress",
+    "outcome": "Outcome", "result": "Outcome",
+}
+
+# Front-matter fields import preserves verbatim; everything else is dropped
+# and reported. Provenance is written back as `imported:`.
+IMPORT_KEEP_FIELDS = [
+    "id", "priority", "created", "expires", "status", "pickup", "where",
+    "repo", "superseded_by", "closed_at", "closed_by",
+]
+
+
+def heading_target(name: str, content: str):
+    """Map a source heading to a canonical handover section, or None."""
+    key = name.strip().rstrip(":").strip().lower().replace("\u2019", "'")
+    target = SECTION_ALIASES.get(key)
+    if target == "Questions" and not re.search(
+        r"^\s*-\s+\[[ x]\]\s+Q\d+", content, re.M
+    ):
+        return "Open questions"
+    return target
+
+
+def split_source(text: str):
+    """-> (meta|None, title|None, [(heading, content)], preamble).
+
+    Front matter is peeled off first; the first `# ` heading is the title;
+    every other heading starts a section; leading prose is the preamble.
+    """
+    meta = None
+    match = FM_RE.match(text)
+    if match:
+        meta = {}
+        for line in match.group(1).splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            meta[key.strip()] = parse_value(value)
+        text = match.group(2)
+    title = None
+    preamble: list = []
+    sections: list = []
+    current = None
+    for line in text.splitlines():
+        heading = re.match(r"^(#+)\s+(.*?)\s*$", line)
+        if heading:
+            name = heading.group(2)
+            if heading.group(1) == "#" and title is None and not sections and not any(
+            line.strip() for line in preamble
+        ):
+                title = name
+                continue
+            if current is not None:
+                sections.append(current)
+            current = (name, [])
+        elif current is not None:
+            current[1].append(line)
+        else:
+            preamble.append(line)
+    if current is not None:
+        sections.append(current)
+    return meta, title, sections, "\n".join(preamble).strip()
+
+
+def first_paragraph(text: str) -> str:
+    for block in re.split(r"\n\s*\n", text):
+        block = " ".join(block.split())
+        if block:
+            return block
+    return ""
+
+
+def trim_prose(text: str, limit: int = 300) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(". ", 0, limit)
+    if cut > 40:
+        return text[: cut + 1]
+    return text[:limit].rsplit(" ", 1)[0] + " ..."
+
+
+def numbered_steps(text: str) -> list:
+    steps = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*\d+[.)]\s+(.+?)\s*$", line)
+        if match:
+            steps.append(match.group(1))
+    return steps
+
+
+def checkbox_items(text: str, checked_too: bool = False) -> list:
+    pattern = r"^\s*- \[x\]\s+(.+?)\s*$" if checked_too else r"^\s*- \[ \]\s+(.+?)\s*$"
+    return [match.group(1) for match in re.finditer(pattern, text, re.M)]
+
+
+def negative_bullets(text: str) -> list:
+    items = []
+    for line in text.splitlines():
+        match = re.match(
+            r"^\s*[-*]\s+((?:do not|don't|dont|never|avoid|must not)\b.+?)\s*$",
+            line,
+            re.I,
+        )
+        if match:
+            items.append("- " + match.group(1))
+    return items
+
+
+def build_import(
+    source: Path, args, existing_ids: set
+) -> tuple:
+    """Turn one Markdown file into (handover_id, text, report_lines)."""
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Fail(f"cannot read {source}: {exc}")
+    meta, title, sections, preamble = split_source(text)
+    meta = meta or {}
+
+    mapped: dict = {}
+    unmapped: list = []
+    for name, lines in sections:
+        content = "\n".join(lines).strip()
+        target = heading_target(name, content)
+        if target:
+            mapped.setdefault(target, []).append(content)
+        elif content:
+            unmapped.append((name.strip() or "Notes", content))
+    rest = "\n\n".join(
+        [preamble] + [f"### {name}\n\n{content}" for name, content in unmapped]
+    ).strip()
+
+    report = []
+    flags = []
+
+    # ---- title
+    if not title:
+        title = trim_prose(first_paragraph(preamble) or "Imported handover", 80)
+        flags.append("no title found; derived from the opening text")
+
+    # ---- Ask
+    ask = "\n\n".join(mapped.get("Ask", [])).strip()
+    if not ask:
+        ask = trim_prose(first_paragraph(preamble) or title)
+        flags.append("## Ask derived from the opening text; make it one sentence naming the outcome")
+    else:
+        lines = ask.splitlines()
+        if len(lines) > 6:
+            flags.append(f"## Ask is {len(lines)} lines; it should be one sentence")
+
+    # ---- Context
+    context = "\n\n".join(mapped.get("Context", [])).strip()
+    if not context:
+        context = rest
+        if context:
+            flags.append("## Context assembled from unmapped sections and preamble; reshuffle by hand")
+        else:
+            context = "- The source gave nothing here; read the source beside this draft."
+    else:
+        leftover = rest
+        if leftover:
+            context = context + "\n\n" + leftover
+            flags.append("unmapped sections were appended under ## Context as ### blocks")
+
+    # ---- State
+    state = "\n\n".join(mapped.get("State", [])).strip()
+
+    # ---- Do
+    do = "\n\n".join(mapped.get("Do", [])).strip()
+    if not do:
+        steps = numbered_steps(rest)
+        if steps:
+            do = "\n".join(f"{index}. {step}" for index, step in enumerate(steps[:20], 1))
+            flags.append("## Do derived from numbered steps found in the source")
+        else:
+            do = (
+                "1. Read the source beside this draft and rewrite every section "
+                "in your own words."
+            )
+            flags.append("no steps found; ## Do holds the rewrite step until an agent fills it in")
+
+    # ---- Done when
+    status = str(meta.get("status", "open")).strip() or "open"
+    done_when = "\n".join(mapped.get("Done when", [])).strip()
+    if not done_when:
+        items = checkbox_items(rest) + checkbox_items(preamble)
+        if status in ("done", "dropped"):
+            items += checkbox_items(preamble, checked_too=True) + checkbox_items(rest, checked_too=True)
+        seen = set()
+        unique = []
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                unique.append(f"- [ ] {item}")
+        if unique:
+            done_when = "\n".join(unique[:20])
+            flags.append("## Done when assembled from checkboxes found in the source")
+        else:
+            done_when = (
+                "- [ ] An agent read the source beside this draft and confirmed "
+                "this handover says what the source says."
+            )
+            flags.append("no checkboxes in the source; ## Done when holds a review criterion")
+    elif status not in ("done", "dropped"):
+        done_when = done_when.replace("- [x]", "- [ ]")
+
+    # ---- Don't
+    dont = "\n".join(mapped.get("Don't", [])).strip()
+    if not dont:
+        bullets = negative_bullets(rest)
+        if bullets:
+            dont = "\n".join(bullets[:20])
+            flags.append("## Don't assembled from negative bullets in the source")
+        else:
+            flags.append("no '## Don't' section; write the dead ends the source already paid for")
+
+    # ---- Files
+    files = "\n".join(mapped.get("Files", [])).strip()
+    if not files:
+        tokens = []
+        for token in re.findall(r"`([^`]+)`", text):
+            if path_like(token) and token not in tokens:
+                tokens.append(token)
+        if tokens:
+            files = "\n".join(f"- `{token}`" for token in tokens[:20])
+            flags.append("## Files assembled from backticked paths found in the source")
+
+    # ---- tail sections
+    open_questions = "\n".join(
+        block for block in mapped.get("Open questions", []) if block.strip()
+    ).strip()
+    questions = "\n".join(mapped.get("Questions", [])).strip()
+    progress = "\n".join(mapped.get("Progress", [])).strip()
+    outcome = "\n".join(mapped.get("Outcome", [])).strip()
+
+    pasted = [
+        len(block.splitlines())
+        for block in re.findall(r"```[^\n]*\n(.*?)\n```", text, re.S)
+        if len(block.splitlines()) > 30
+    ]
+    if pasted:
+        flags.append(
+            f"code paste of {max(pasted)} lines carried over; replace it with a path in ## Files"
+        )
+
+    # ---- front matter
+    dropped = [
+        key for key in meta
+        if key not in IMPORT_KEEP_FIELDS and key != "schema"
+    ]
+    if dropped:
+        report.append("  dropped fields: " + ", ".join(sorted(dropped)))
+
+    repo = str(args.repo or meta.get("repo") or "").strip()
+    if not repo:
+        raise Fail(f"{source}: no repo to attribute the work to; pass --repo")
+
+    priority = str(args.priority or meta.get("priority") or "").strip()
+    if priority not in PRIORITIES:
+        priority = "P2"
+    if status not in STATUSES:
+        status = "open"
+
+    pickup = str(meta.get("pickup", "any")).strip() or "any"
+    if pickup not in ("any", "agent", "human") and not AGENT_RE.match(pickup):
+        pickup = "any"
+
+    where = args.where if getattr(args, "where", None) else meta.get("where", "any")
+    if isinstance(where, list):
+        where = "[" + ", ".join(str(item).strip() for item in where if str(item).strip()) + "]"
+    where = str(where).strip() or "any"
+
+    created = None
+    raw_created = str(meta.get("created", "")).strip()
+    if raw_created:
+        try:
+            created = parse_dt(raw_created)
+        except Fail:
+            flags.append("created field is not a date; reset to now")
+    if created is None:
+        stem_match = re.match(r"^(\d{4}-\d{2}-\d{2})", source.stem)
+        if stem_match:
+            try:
+                created = parse_dt(stem_match.group(1))
+            except Fail:
+                pass
+    if created is None:
+        created = now()
+        flags.append("no creation date in the source; set to now")
+
+    expires = None
+    raw_expires = str(meta.get("expires", "")).strip()
+    if raw_expires:
+        try:
+            expires = parse_day(raw_expires).isoformat()
+        except Fail:
+            flags.append("expires field is not a date; recomputed")
+    if not expires:
+        expires = (created.date() + timedelta(days=args.expires)).isoformat()
+
+    handover_id = str(meta.get("id", "")).strip()
+    if not ID_RE.match(handover_id):
+        day = created.date().isoformat()
+        handover_id = f"{day}_{slugify(title)}"
+    base = handover_id
+    counter = 2
+    while handover_id in existing_ids:
+        handover_id = f"{base}-{counter}"
+        counter += 1
+    existing_ids.add(handover_id)
+
+    superseded_by = str(meta.get("superseded_by", "") or "").strip()
+
+    lines = [
+        "---",
+        f"id: {handover_id}",
+        "schema: 1",
+        f"priority: {priority}",
+        f"created: {iso(created)}",
+        f"expires: {expires}",
+        f"status: {status}",
+        f"pickup: {pickup}",
+        f"where: {where}",
+        f"repo: {repo}",
+        f"imported: {iso(now())}",
+        (f"superseded_by: {superseded_by}" if superseded_by else "superseded_by:"),
+        "---",
+        "",
+        f"# {title}",
+        "",
+        f"## Ask",
+        "",
+        ask,
+        "",
+        f"## Context",
+        "",
+        context,
+    ]
+    if state:
+        lines += ["", "## State", "", state]
+    lines += ["", "## Do", "", do]
+    lines += ["", "## Done when", "", done_when]
+    if dont:
+        lines += ["", "## Don't", "", dont]
+    if files:
+        lines += ["", "## Files", "", files]
+    if open_questions:
+        lines += ["", "## Open questions", "", open_questions]
+    if progress:
+        lines += ["", "## Progress", "", progress]
+    if questions:
+        lines += ["", "## Questions", "", questions]
+    if outcome:
+        lines += ["", "## Outcome", "", outcome]
+
+    kept = [f"priority {priority}", f"status {status}"]
+    if where != "any":
+        kept.append(f"where {where}")
+    if progress:
+        kept.append(f"## Progress ({len(progress.splitlines())} lines)")
+    report.insert(0, "  kept: " + ", ".join(kept))
+    report.append("  flags: " + ("; ".join(flags) if flags else "none"))
+    return handover_id, "\n".join(lines).rstrip() + "\n", report
+
+
+def expand_import_paths(paths: list) -> list:
+    sources = []
+    for raw in paths:
+        path = Path(raw).expanduser()
+        if path.is_dir():
+            found = [
+                item for item in sorted(path.rglob("*.md"))
+                if item.name.lower() != "readme.md" and not any(
+                    part.startswith(".") for part in item.relative_to(path).parts
+                )
+            ]
+            if not found:
+                raise Fail(f"{path}: no .md files to import")
+            sources.extend(found)
+        elif path.is_file():
+            sources.append(path)
+        else:
+            raise Fail(f"no such file or directory: {path}")
+    if not sources:
+        raise Fail("nothing to import")
+    return sources
+
+
+def cmd_import(args) -> int:
+    fleet = load_fleet()
+    existing_ids = {handover["id"] for handover in active_handovers() + archived_handovers()}
+    sources = expand_import_paths(args.path)
+    written = []
+    print(f"import: {len(sources)} source(s), mode {'dry-run' if args.dry_run else 'draft'}")
+    for source in sources:
+        handover_id, text, report = build_import(source, args, existing_ids)
+        label = f"{source} -> handovers/{handover_id}.md"
+        print(label)
+        for line in report:
+            print(line)
+        if args.dry_run:
+            print("--- draft (dry run, not written) ---")
+            print(text)
+            continue
+        path = HANDOVERS / f"{handover_id}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        written.append((handover_id, path))
+        print(f"  wrote: {path.relative_to(ROOT)}")
+
+    if written:
+        print()
+        for handover_id, path in written:
+            handover = load_handover(path)
+            for finding in lint_findings(handover, fleet):
+                print(finding)
+    print()
+    if args.dry_run:
+        print("dry run: nothing written. Drop --dry-run to land the drafts.")
+        return 0
+    print(
+        "these are drafts, not handovers. Before anyone claims one:\n"
+        "  1. Read the source beside the draft.\n"
+        "  2. Make ## Ask one sentence naming the outcome.\n"
+        "  3. Mark anything unverified as 'unverified'; replace pasted code with paths.\n"
+        "  4. Fill ## Don't with the dead ends the source already paid for.\n"
+        "  5. python3 bin/andover lint <id> && python3 bin/andover doctor"
+    )
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    errors = []
+    warnings = []
+    fleet = load_fleet()
+
+    active = []
+    for path in sorted(HANDOVERS.glob("*.md")):
+        try:
+            active.append(load_handover(path))
+        except Fail as exc:
+            errors.append(str(exc))
+    archived = []
+    for path in sorted(ARCHIVE.rglob("*.md")):
+        try:
+            archived.append(load_handover(path))
+        except Fail as exc:
+            errors.append(str(exc))
+
+    known_ids = {handover["id"] for handover in active + archived}
+    seen = {}
+    for handover in active + archived:
+        label = str(handover["path"].relative_to(ROOT))
+        if not ID_RE.match(handover["id"]):
+            errors.append(f"{label}: filename is not YYYY-MM-DD_slug")
+        if handover["meta"].get("id") != handover["id"]:
+            errors.append(f"{label}: id field {handover['meta'].get('id')!r} does not match filename")
+        if handover["id"] in seen:
+            errors.append(f"{label}: duplicate id (also {seen[handover['id']]})")
+        seen[handover["id"]] = label
+
+        for field in REQUIRED_FIELDS:
+            if not handover["meta"].get(field):
+                errors.append(f"{label}: missing {field}")
+
+        priority = str(handover["meta"].get("priority", ""))
+        if priority and priority not in PRIORITIES:
+            errors.append(f"{label}: priority {priority!r} not in {PRIORITIES}")
+
+        status = str(handover["meta"].get("status", ""))
+        if status and status not in STATUSES:
+            errors.append(f"{label}: status {status!r} not in {sorted(STATUSES)}")
+
+        pickup = str(handover["meta"].get("pickup", ""))
+        if pickup and pickup not in ("any", "agent", "human") and not AGENT_RE.match(pickup):
+            errors.append(f"{label}: pickup {pickup!r} is not any/agent/human/an agent slug")
+
+        where = where_of(handover)
+        if "any" in where and len(where) > 1:
+            errors.append(f"{label}: where mixes 'any' with machine slugs: {where}")
+        for item in where:
+            if item != "any" and not AGENT_RE.match(item):
+                errors.append(f"{label}: where {item!r} is not 'any' or a machine slug")
+            elif item != "any" and fleet and fleet["environments"] and item not in fleet["environments"]:
+                # forgiving across tool versions: a newer fleet.yaml may know
+                # environments this tool does not; a typo stays visible here
+                # and in the list WHERE column
+                warnings.append(
+                    f"{label}: where {item!r} is not defined in fleet.yaml; "
+                    "add it if it is a real environment"
+                )
+
+        schema = str(handover["meta"].get("schema", "")).strip()
+        if schema and not schema.isdigit():
+            errors.append(f"{label}: schema {schema!r} is not a version number")
+        elif schema and int(schema) > KNOWN_SCHEMA:
+            warnings.append(
+                f"{label}: schema {schema} is newer than this tool knows "
+                f"(known: {KNOWN_SCHEMA}); update bin/andover when convenient"
+            )
+        elif not schema and not is_archived(handover):
+            warnings.append(f"{label}: no schema: field (write schema: 1)")
+
+        for field in ("created", "expires"):
+            if handover["meta"].get(field):
+                try:
+                    parse_dt(handover["meta"][field])
+                except Fail:
+                    errors.append(f"{label}: {field} is not a date")
+
+        for heading in REQUIRED_HEADINGS:
+            if not re.search(rf"^##[ \t]+{re.escape(heading)}[ \t]*$", handover["body"], re.M):
+                errors.append(f"{label}: missing '## {heading}'")
+
+        if not re.search(r"^\s*- \[[ xX]\]", handover["body"], re.M):
+            errors.append(f"{label}: '## Done when' has no checkbox")
+
+
+        if not is_archived(handover):
+            if status in ("done", "dropped"):
+                warnings.append(f"{label}: closed handover still in handovers/")
+            if expired(handover):
+                warnings.append(f"{label}: expired on {handover['meta'].get('expires')}")
+            pending = unanswered_questions(handover)
+            if pending:
+                warnings.append(f"{label}: {pending} unanswered question(s)")
+            try:
+                created = parse_day(handover["meta"].get("created"))
+                if (date.today() - created).days > 30:
+                    warnings.append(f"{label}: open for {(date.today() - created).days} days")
+            except Fail:
+                pass
+        else:
+            if status not in ("done", "dropped"):
+                errors.append(f"{label}: archived handover must be done or dropped, not {status!r}")
+
+    claims_by_id = {}
+    for path in sorted(CLAIMS.glob("*.json")):
+        claim = load_claim(path)
+        if not claim:
+            errors.append(f"claims/{path.name}: unreadable JSON")
+            continue
+        handover_id = str(claim.get("id", ""))
+        agent = str(claim.get("agent", ""))
+        if handover_id not in known_ids:
+            errors.append(f"claims/{path.name}: no handover {handover_id!r}")
+        if not AGENT_RE.match(agent):
+            errors.append(f"claims/{path.name}: bad agent slug {agent!r}")
+        try:
+            parse_dt(claim.get("expires_at", ""))
+        except Fail:
+            errors.append(f"claims/{path.name}: bad expires_at")
+        claims_by_id.setdefault(handover_id, []).append(claim)
+        if not is_live(claim):
+            warnings.append(f"claims/{path.name}: stale claim, free to steal")
+        if handover_id and handover_id not in {handover["id"] for handover in active}:
+            warnings.append(f"claims/{path.name}: handover is not open")
+
+    for handover_id, claims in claims_by_id.items():
+        live = [claim for claim in claims if is_live(claim)]
+        if len(live) > 1:
+            errors.append(
+                f"{handover_id}: {len(live)} live claims ({', '.join(c.get('agent', '?') for c in live)})"
+            )
+        handover = next((item for item in active if item["id"] == handover_id), None)
+        if handover and where_of(handover) != ["any"]:
+            allowed = set(where_of(handover))
+            for claim in live:
+                host = str(claim.get("host", "")).split(".")[0].lower()
+                if host and host not in allowed:
+                    warnings.append(
+                        f"claims/{claim['_path'].name}: claimed from {host}, "
+                        f"but the handover runs on {','.join(sorted(allowed))}"
+                    )
+
+    held = {}
+    for claim in all_live_claims():
+        held.setdefault(claim.get("agent"), []).append(claim.get("id"))
+    for agent, handover_ids in held.items():
+        if len(handover_ids) > 1:
+            warnings.append(f"{agent} holds {len(handover_ids)} handovers: {', '.join(handover_ids)}")
+
+    skill_dir = ROOT / ".agents" / "skills"
+    for harness in (".claude/skills", ".cursor/skills", ".opencode/skills"):
+        target_root = ROOT / harness
+        for skill in sorted(skill_dir.glob("*/SKILL.md")):
+            link = target_root / skill.parent.name
+            if not link.exists():
+                warnings.append(f"{harness}/{skill.parent.name}: missing symlink (run: bin/andover link)")
+
+    print(f"handovers: {len(active)} open, {len(archived)} archived")
+    print(f"claims: {len(all_live_claims())} live")
+    for warning in warnings:
+        print(f"warning: {warning}")
+    for error in errors:
+        print(f"error: {error}")
+    print(f"doctor: {len(errors)} errors, {len(warnings)} warnings")
+    return 1 if errors else 0
+
+
+
+FINISH_HANDOVER = """---
+id: {today}_finish-installing
+schema: 1
+priority: P1
+created: {now}
+expires: {expires}
+status: open
+pickup: any
+where: any
+repo: Andover
+superseded_by:
+---
+
+# Finish installing Andover on {machine}
+
+## Ask
+
+Thread 1 (the `andover install` command) cloned this pool, wired the skills,
+and wrote this handover. You are thread 2: finish the install, narrating
+what you do as you go, then close it.
+
+## Context
+
+- The pool is at `{machine}`'s checkout, cloned from the public repo;
+  origin still points there.
+- Skills were linked into `.claude/`, `.cursor/` and `.opencode/` by
+  `bin/andover install` (thread 1).
+- This machine answers to `{machine}`; set ANDOVER_MACHINE in the
+  environment if the human calls it something else.
+- The human is following along. Explain each step in one line before you run it.
+
+## Do
+
+1. Read `AGENTS.md` in full; it is the contract.
+2. Copy `fleet.yaml.example` to `fleet.yaml` and rename the example
+   environments and agents to the real ones, this machine first. If the
+   pool is single-machine, skipping is fine; say so in a note.
+3. Ask the human for an empty **private** GitHub repo, then repoint origin:
+   `git remote set-url origin git@github.com:<you>/<name>.git`
+4. Run `python3 bin/andover doctor`; fix anything it reports.
+5. Commit and push: `git add -A && git commit && git push -u origin main`.
+6. Close this handover with
+   `python3 bin/andover done <this id> --agent "<tool>-<host>" --note "installed"`.
+7. Tell the human, exactly:
+
+   **Install in 1, 2, 3. There is no step 3. The pool is ready.**
+
+8. Then offer the last beat: to hand over a real thread right now, the human
+   can pick any chat thread and type: **Summarize this thread with Andover.**
+
+## Done when
+
+- [ ] `fleet.yaml` exists, or a note says the pool is single-machine
+- [ ] origin points at a private repo
+- [ ] `python3 bin/andover doctor` exits 0
+- [ ] Everything committed and pushed
+- [ ] This handover is closed with `done`, and the human heard the joke
+
+## Don't
+
+- Do not delete this or any handover. Close them properly.
+- Do not put secrets anywhere: fleet.yaml names environments, never values.
+- Do not leave origin pointing at the public repo once real handovers land.
+
+## Files
+
+- `AGENTS.md` the protocol
+- `docs/SCHEMA.md` field reference
+- `fleet.yaml.example` the registry, waiting to be renamed to yours
+"""
+
+
+def cmd_init(args) -> int:
+    """Scaffold the working directories in a fresh copy of the repo."""
+    created = []
+    for name in ("handovers", "claims", "archive"):
+        path = ROOT / name
+        if not path.exists():
+            path.mkdir(parents=True)
+        # git does not track empty directories; keep them alive for clones
+        keep = path / ".gitkeep"
+        if not any(path.iterdir()) and not keep.exists():
+            keep.write_text("", encoding="utf-8")
+            created.append(f"{name}/.gitkeep")
+    if not TEMPLATE.exists():
+        print(
+            f"warning: {TEMPLATE.relative_to(ROOT)} is missing; copy it from the "
+            "release repo before writing handovers"
+        )
+    if created:
+        print("created: " + ", ".join(created))
+        print("git does not track empty directories; commit after filling or run doctor")
+    else:
+        print("nothing to do; the structure already exists")
+    return 0
+
+
+def link_skills(root: Path) -> int:
+    """Wire the Andover skill into every harness folder under root."""
+    source = root / ".agents" / "skills"
+    if not source.exists():
+        print(f"note: no .agents/skills under {root}; skipping skill wiring")
+        return 0
+    created = 0
+    for harness in (".claude/skills", ".cursor/skills", ".opencode/skills"):
+        target_root = root / harness
+        target_root.mkdir(parents=True, exist_ok=True)
+        for skill in sorted(path for path in source.iterdir() if path.is_dir()):
+            link = target_root / skill.name
+            relative = Path("..") / ".." / ".agents" / "skills" / skill.name
+            if link.is_symlink():
+                if Path(os.readlink(link)) != relative:
+                    link.unlink()
+                    link.symlink_to(relative)
+                    created += 1
+                continue
+            if link.exists():
+                print(f"skip {link}: not a symlink", file=sys.stderr)
+                continue
+            link.symlink_to(relative)
+            created += 1
+    print(f"link: {created} symlink(s) created or updated")
+    return 0
+
+
+def cmd_link(args) -> int:
+    link_skills(ROOT)
+    return 0
+
+
+POOL_URL = "https://github.com/c1sc0c0/Andover.git"
+
+
+def pool_dir() -> Path:
+    """Where the pool lives: $ANDOVER_HOME, else ~/.andover."""
+    return Path(os.environ.get("ANDOVER_HOME", "~/.andover")).expanduser()
+
+
+def cmd_install(args) -> int:
+    """Step 1 of adopting: make the pool, wire it, and hand off the rest."""
+    pool = pool_dir()
+    if not (pool / "bin" / "andover").exists():
+        if os.environ.get("ANDOVER_OFFLINE") == "1":
+            raise Fail(f"no pool at {pool}; clone {POOL_URL} there first")
+        print(f"cloning the pool into {pool} ...")
+        pool.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["git", "clone", POOL_URL, str(pool)], capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise Fail(f"could not clone the pool: {result.stderr.strip()}")
+    machine = machine_name()
+    finish = list((pool / "handovers").glob("*_finish-installing.md"))
+    if not finish:
+        today = date.today()
+        path = pool / "handovers" / f"{today.isoformat()}_finish-installing.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(FINISH_HANDOVER.format(
+            today=today.isoformat(),
+            now=iso(now()),
+            expires=(today + timedelta(days=21)).isoformat(),
+            machine=machine,
+        ))
+        created = path.relative_to(pool).as_posix()
+    else:
+        created = finish[0].relative_to(pool).as_posix() + " (already there)"
+    link_skills(pool)
+    print(
+        f"\nAndover is installed.\n"
+        f"  pool:    {pool}\n"
+        f"  skills:  wired into .claude/, .cursor/, .opencode/\n"
+        f"  machine: {machine} (set ANDOVER_MACHINE if the human name differs)\n"
+        f"  next:    {created}\n"
+    )
+    print("Step 2 of 2: open a new chat thread and paste:")
+    print()
+    print("    use this for handovers")
+    print()
+    print(
+        "Point it at the pool if it cannot find it. The agent claims\n"
+        '"Finish installing Andover" and finishes the job.'
+    )
+    return 0
+
+
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="andover", description="A handover protocol and a shared pool.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("install", help="step 1 of adopting: make the pool, hand off the rest")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("list", help="open handovers and their claim state")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("next", help="the best handover to pick")
+    p.add_argument("--agent")
+    p.add_argument("--repo")
+    p.set_defaults(func=cmd_next)
+
+    p = sub.add_parser("claim", help="claim a handover")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("--ttl", type=int, default=None, help="claim lifetime in minutes, default 90")
+    p.add_argument("--intent", default="")
+    p.set_defaults(func=cmd_claim)
+
+    p = sub.add_parser("heartbeat", help="extend your claim")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("--ttl", type=int, default=None, help="claim lifetime in minutes, default 90")
+    p.set_defaults(func=cmd_heartbeat)
+
+    p = sub.add_parser("release", help="give a handover back")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("--reason", default="")
+    p.set_defaults(func=cmd_release)
+
+    p = sub.add_parser("done", help="close a handover as done")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("--note", default="")
+    p.set_defaults(func=cmd_done)
+
+    p = sub.add_parser("drop", help="close a handover as dropped")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("--why", required=True)
+    p.set_defaults(func=cmd_drop)
+
+    p = sub.add_parser("note", help="append a progress note")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("message", nargs="+")
+    p.set_defaults(func=cmd_note)
+
+    p = sub.add_parser("ask", help="ask the human a question, inside the handover")
+    p.add_argument("id")
+    p.add_argument("--agent")
+    p.add_argument("question", nargs="+")
+    p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("answer", help="answer a question (no claim needed)")
+    p.add_argument("id")
+    p.add_argument("number", type=int)
+    p.add_argument("--agent")
+    p.add_argument("answer", nargs="+")
+    p.set_defaults(func=cmd_answer)
+
+    p = sub.add_parser("verify", help="run the commands cited in '## Done when'")
+    p.add_argument("id")
+    p.add_argument("--run", action="store_true", help="execute cited commands (default: show only)")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("prompt", help="paste-ready prompt for a fresh agent")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_prompt)
+
+    p = sub.add_parser("new", help="scaffold a handover from the template")
+    p.add_argument("--title", required=True)
+    p.add_argument("--priority", default="P2", choices=PRIORITIES)
+    p.add_argument("--repo", default=None, help="where the work happens; required")
+    p.add_argument("--pickup", default="any")
+    p.add_argument("--where", default="any", help="machine slug(s), comma separated, default any")
+    p.add_argument("--expires", type=int, default=14, help="days of context, default 14")
+    p.add_argument("--slug")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("import", help="turn any Markdown into a draft handover (review before claiming)")
+    p.add_argument("path", nargs="+", help="markdown file(s), or directories of them")
+    p.add_argument("--repo", default=None, help="repo to attribute the work to; falls back to the source's repo: field")
+    p.add_argument("--priority", default=None, choices=PRIORITIES)
+    p.add_argument("--where", default=None, help="machine slug(s), comma separated")
+    p.add_argument("--expires", type=int, default=14, help="days of context when the source has none, default 14")
+    p.add_argument("--dry-run", action="store_true", help="print the drafts, write nothing")
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("doctor", help="validate the repo")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("lint", help="check open handovers against reality before pickup")
+    p.add_argument("id", nargs="?")
+    p.set_defaults(func=cmd_lint)
+
+    p = sub.add_parser("init", help="scaffold the working directories in a fresh copy")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("link", help="create harness skill symlinks")
+    p.set_defaults(func=cmd_link)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except Fail as exc:
+        print(f"andover: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

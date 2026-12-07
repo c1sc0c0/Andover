@@ -1,0 +1,25 @@
+# Andover fleet registry: instance data, not protocol.
+# Copy this file to fleet.yaml and edit it for your fleet. When fleet.yaml
+# exists, doctor validates every handover's `where:` against the environments
+# below, so a typo in a handover file stays visible as a warning instead of
+# becoming invisible work. Register every new environment and agent as it joins.
+#
+# means: what lives in an environment that others cannot reach (credentials,
+# datasets, devices, sessions). Free-form tokens, for the human and the writer.
+#
+# This example is illustrative. Your real fleet.yaml is private and gitignored
+# is fine, but committing it in a private repo is how the whole fleet shares it.
+
+environments:
+  laptop-alice:
+    means: [dev-keys]
+  build-server:
+    means: [deploy-token, dataset]
+    note: example environment with shared means
+
+agents:
+  cursor-laptop-alice: laptop-alice
+  human-alice: laptop-alice
+
+repos:
+  example-project: ~/src/example-project
